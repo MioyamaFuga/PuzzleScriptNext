@@ -748,7 +748,9 @@ function onKeyDown(event) {
 	}
 
 	if ((!IDE) && event.keyCode===77){//m
-		toggleMute();		
+		if (!(typeof WorldMapExt !== "undefined" && WorldMapExt.canReturnToHub())) {
+			toggleMute();
+		}
 	}
 
 	// discard duplicates, but don't pass them through either
@@ -1165,6 +1167,14 @@ function checkKey(e,justPressed) {
 			return prevent(e);
         }
         case 13://enter
+        {
+			if (!textMode) {
+				if (justPressed && !levelEditorOpened && typeof WorldMapExt !== "undefined") {
+					WorldMapExt.handleEnterKey();
+				}
+				return prevent(e);
+			}
+        }
         case 32://space
         //case 67://c
         case 88://x
@@ -1181,6 +1191,15 @@ function checkKey(e,justPressed) {
             	return prevent(e);
             }
         break;
+        }
+        case 77://m
+        {
+			if (!titleScreen && justPressed && !levelEditorOpened && typeof WorldMapExt !== "undefined") {
+				if (WorldMapExt.handleExitKey()) {
+					return prevent(e);
+				}
+			}
+			break;
         }
         case 85://u
         case 90://z
@@ -1480,7 +1499,10 @@ function update() {
         }
     }
     if (winning) {
-        if (timer/1000>0.5) {
+        var winDelaySec = (typeof WorldMapExt !== "undefined" && typeof WorldMapExt.getWinDelaySeconds === "function")
+            ? WorldMapExt.getWinDelaySeconds()
+            : 0.5;
+        if (timer/1000>winDelaySec) {
             winning=false;
             nextLevel();
         }

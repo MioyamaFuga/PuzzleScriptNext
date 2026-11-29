@@ -48,6 +48,7 @@ function getPauseScreen(state) {
 		"",
 		"resume game",
 		!state.metadata.norestart ? "replay level from the start" : null,
+		(typeof WorldMapExt !== "undefined" && WorldMapExt.canReturnToHub()) ? "return to world map" : null,
 		state.metadata.level_select ? "go to level select screen" : null,
 		"exit to title screen",
 	].filter(l => l != null);
@@ -303,6 +304,9 @@ function selectPauseScreen(lineNo) {
 			titleScreen = false;
 			canvasResize();
 		} : null,
+		(typeof WorldMapExt !== "undefined" && WorldMapExt.canReturnToHub()) ? () => {
+			WorldMapExt.returnToParentHub({ fromWin: false });
+		} : null,
 		state.metadata.level_select ? () => {
 			titleSelection = null;
 			gotoLevelSelectScreen();
@@ -493,6 +497,9 @@ function gotoLevel(index) {
 function gotoLink() {
 	if (debugSwitch.includes('load')) console.log('gotoLink()', `stack:`, linkStack);
   	if (solving) return;
+	if (typeof WorldMapExt !== "undefined" && WorldMapExt.onEngineGotoLink()) {
+		return;
+	}
 	for (const position of playerPositions) {
 		const level = state.levels[curLevelNo];
 		const objids = level.getObjects(position);
@@ -991,6 +998,9 @@ function setGameState(_state, command, randomseed) {
 
     if (command[0]!=="rebuild"){
       backups=[];
+      if (typeof WorldMapExt !== "undefined") {
+        WorldMapExt.onGameReset();
+      }
     }
     if (state.metadata.realtime_interval!==undefined) {
       autotick=0;
@@ -3675,7 +3685,7 @@ function checkWin(dontDoWin) {
 	}
 
 	var won= false;
-	if (state.winconditions.length>0)  {
+	if (state.winconditions.length>0 && !(typeof WorldMapExt !== "undefined" && WorldMapExt.shouldSuppressWinConditions()))  {
 		var passed=true;
 		for (var wcIndex=0;wcIndex<state.winconditions.length;wcIndex++) {
 			var wincondition = state.winconditions[wcIndex];
@@ -3760,6 +3770,10 @@ function DoWin() {
 	againing = false;
 	tryPlayEndLevelSound();
 
+	if (typeof WorldMapExt !== "undefined" && WorldMapExt.onLevelWon()) {
+		return;
+	}
+
 	if (linkStack.length > 0) { 		// got here by link so go back there
 		returnLink();
 		processInput(-1, true);			// allow trigger on rules with no movement
@@ -3777,6 +3791,9 @@ function DoWin() {
 
 function nextLevel() {
 	if (debugSwitch.includes('load')) console.log(`nextLevel()`, `curLevelNo=${curLevelNo}`);
+	if (typeof WorldMapExt !== "undefined" && WorldMapExt.onAdvanceAfterWin()) {
+		return;
+	}
 	againing=false;
 	messagetext="";
 	statusText = "";
@@ -3788,6 +3805,9 @@ function nextLevel() {
 	if (titleScreen && titleMode <= 1) {
 		linkStack = [];
 		backups = [];
+		if (typeof WorldMapExt !== "undefined") {
+			WorldMapExt.onGameReset();
+		}
 		if(isContinueOptionSelected()) {
 			// continue
 			loadLevelFromStateOrTarget();

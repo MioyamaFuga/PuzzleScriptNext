@@ -248,6 +248,9 @@ function generateTitleScreen(hoverLine, scrollIncrement, selectLine) {
 				lineColorOverride[3 + x] = state.author_color;
 		});
 	}
+	if (typeof WorldMapExt !== "undefined") {
+		WorldMapExt.updateHud();
+	}
 	redraw();
 }
 
@@ -741,6 +744,9 @@ function loadLevelFromLevelDat(state,leveldat,randomseed,clearinputhistory) {
 
 	if (clearinputhistory===true){
 		clearInputHistory();
+	}
+	if (typeof WorldMapExt !== "undefined") {
+		WorldMapExt.onLevelLoaded();
 	}
 }
 
@@ -1290,6 +1296,9 @@ function restoreLevel(lev, snapCamera, resetTween = true, resetAutoTick = true) 
 	messagetext = "";  //fix for hang
     curLevel.commandQueue=[];
     curLevel.commandQueueSourceRules=[];
+	if (typeof WorldMapExt !== "undefined") {
+		WorldMapExt.onLevelLoaded();
+	}
 }
 
 // globals
@@ -3193,6 +3202,9 @@ function processInput(dir,dontDoWin,dontModify,bak,coord) {
 	if (debugSwitch.includes('profile')) console.profileEnd('INP');
 	perfCounters.elapsed = Date.now() - perfCounters.start;
 	if (debugSwitch.includes('perf')) console.log(perfCounters);
+	if (!dontModify && typeof WorldMapExt !== "undefined") {
+		WorldMapExt.onTurnEnd();
+	}
 	return ret;
 }
 function procInp(dir,dontDoWin,dontModify,bak,coord) {

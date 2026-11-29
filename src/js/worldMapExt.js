@@ -1,9 +1,9 @@
-/* global state, curLevel, curLevelNo, titleScreen, textMode, winning, againing,
+/* global state, curLevel, curLevelNo, titleScreen, titleMode, textMode, winning, againing,
    messagetext, statusText, quittingMessageScreen, quittingTitleScreen,
    solving, levelEditorOpened, backups, restartTarget, linkStack, keybuffer,
-   canvas, lastDownTarget,
-   backupLevel, deepClone, gotoLevel, restoreLevel, RebuildLevelArrays,
-   DoRestart, tryPlayCancelSound, updateLocalStorage, resetFlickDat,
+   canvas, lastDownTarget, IDE,
+   backupLevel, addUndoState, deepClone, gotoLevel, restoreLevel, RebuildLevelArrays,
+   DoRestart, DoUndo, tryPlayCancelSound, updateLocalStorage, resetFlickDat,
    initSmoothCamera, updateCameraPositionTarget, clearInputHistory,
    canvasResize, redraw, playSound, unitTesting */
 
@@ -12,6 +12,8 @@
 
   const HUD_ID = "wm-ext-hud";
   const BANNER_ID = "wm-ext-clear-banner";
+  const STORAGE_PREFIX = "psnext_wm_";
+  const STORAGE_SCHEMA_VERSION = 1;
   const STAGE_CLEAR_DELAY_SEC = 0.9;
 
   // SOUNDS セクション未指定時のフォールバック効果音シード（sfxr）
@@ -27,6 +29,66 @@
     "player"
   ]);
 
+  function hashString(str) {
+    let h = 0x811c9dc5;
+    for (let i = 0; i < str.length; i++) {
+      h ^= str.charCodeAt(i);
+      h = Math.imul(h, 0x01000193);
+    }
+    return (h >>> 0).toString(16).padStart(8, "0");
+  }
+
+  function normalizeStageName(name) {
+    return String(name || "").trim();
+  }
+
+  function setsEqual(setA, setB) {
+    if (setA.size !== setB.size) return false;
+    for (const item of setA) {
+      if (!setB.has(item)) return false;
+    }
+    return true;
+  }
+
+  // wmMeta の入れ子肥大化を防ぐフラットな盤面スナップショット複製
+  function clonePlainSnapshot(snap) {
+    if (!snap) return null;
+    const copy = {
+      dat: snap.dat ? Array.from(snap.dat) : [],
+      width: snap.width,
+      height: snap.height,
+      oldflickscreendat: Array.isArray(snap.oldflickscreendat)
+        ? snap.oldflickscreendat.slice()
+        : [],
+      cameraPositionTarget: snap.cameraPositionTarget
+        ? Object.assign({}, snap.cameraPositionTarget)
+        : {},
+      levelNo: snap.levelNo
+    };
+    if (snap.metadata !== undefined && typeof deepClone === "function") {
+      copy.metadata = deepClone(snap.metadata);
+    }
+    if (snap.status !== undefined) {
+      copy.status = snap.status;
+    }
+    return copy;
+  }
+
+  function cloneHubStack(stack) {
+    if (!Array.isArray(stack)) return [];
+    return stack.map(function (frame) {
+      return {
+        levelNo: frame.levelNo,
+        levelName: frame.levelName,
+        snapshot: clonePlainSnapshot(frame.snapshot),
+        restartSnapshot: clonePlainSnapshot(frame.restartSnapshot),
+        enteredCellIndex: frame.enteredCellIndex,
+        targetLevelNo: frame.targetLevelNo,
+        targetLevelName: frame.targetLevelName
+      };
+    });
+  }
+
   function focusGameCanvas() {
     if (typeof canvas !== "undefined" && canvas) {
       if (typeof lastDownTarget !== "undefined") {
@@ -38,10 +100,11 @@
     }
   }
 
-  function makeHudButton(label, onClick) {
+  function makeHudButton(label, onClick, variant) {
     const btn = document.createElement("button");
     btn.type = "button";
     btn.textContent = label;
+    const isDanger = variant === "danger";
     btn.style.cssText = [
       "pointer-events: auto",
       "cursor: pointer",
@@ -49,9 +112,9 @@
       "padding: 2px 8px",
       "font-size: 12px",
       "font-family: sans-serif",
-      "color: #f0eee6",
-      "background: #353849",
-      "border: 1px solid #727694",
+      "color: " + (isDanger ? "#ffb4b4" : "#f0eee6"),
+      "background: " + (isDanger ? "#44262c" : "#353849"),
+      "border: 1px solid " + (isDanger ? "#8c4652" : "#727694"),
       "border-radius: 4px",
       "line-height: 1.3"
     ].join(";");
@@ -74,28 +137,210 @@
     hudEl: null,
     bannerEl: null,
 
-    // 親マップ退避スタック（多階層ワールド対応）
+    // 単一時系列Undoをレベル遷移（allow_undo_level未指定時含む）でも維持するフラグ
+    preserveUndoAcrossLevels: true,
+
+    // 1. 永続化するクリア済みステージ集合（正規化済みステージ名）
+    clearedLevels: new Set(),
+    loadedStorageKey: null,
+    lastHubLevelName: "",
+
+    // 2. 親マップ退避スタック（多階層ワールド対応）
     hubStack: [],
 
-    // マップ帰還直後の自動link再発火ループ防止ガード
+    // 3. マップ帰還直後の自動link再発火ループ防止ガード
     suppressLinkCellIndex: -1,
-
-    // メッセージ画面を挟んでステージへ入った場合のUndo/Restart初期化フラグ
-    pendingStageInit: false,
 
     // ステージクリア演出中フラグ（待機時間後に親マップへ帰還）
     isClearingStage: false,
     clearChimeTimer: null,
 
-    // HUD状態スナップショット（デバッグ・テスト参照用）
+    // 4. HUD状態スナップショット（デバッグ・テスト参照用）
     hud: {
       mode: "hub", // "hub" | "stage" | "standalone"
       currentName: "",
       standingLinkTarget: null,
+      isCleared: false,
+      clearedCount: 0,
       totalLinkedStages: 0
     },
 
-    // --- 効果音フォールバック（SOUNDS未定義でも気持ちよく鳴らす） ---
+    // --- 単一時系列 Undo メタデータの記録・比較・復元 ---
+    captureUndoMeta: function () {
+      return {
+        hubStack: cloneHubStack(this.hubStack),
+        cleared: Array.from(this.clearedLevels),
+        suppressLinkCellIndex: this.suppressLinkCellIndex,
+        lastHubLevelName: this.lastHubLevelName,
+        restartSnapshot:
+          typeof restartTarget !== "undefined" && restartTarget
+            ? clonePlainSnapshot(restartTarget)
+            : null
+      };
+    },
+
+    undoMetaDiffers: function (meta) {
+      if (!meta) return false;
+      const metaStackLen = Array.isArray(meta.hubStack) ? meta.hubStack.length : 0;
+      if (metaStackLen !== this.hubStack.length) return true;
+      const metaCleared = new Set(Array.isArray(meta.cleared) ? meta.cleared : []);
+      if (!setsEqual(metaCleared, this.clearedLevels)) return true;
+      return false;
+    },
+
+    beforeUndoRestore: function (torestore) {
+      // クリア待機演出中に Z が押された場合も安全に解除
+      this.isClearingStage = false;
+      if (this.clearChimeTimer) {
+        clearTimeout(this.clearChimeTimer);
+        this.clearChimeTimer = null;
+      }
+      this.setClearBanner(false);
+
+      if (!torestore || !torestore.wmMeta) {
+        return;
+      }
+      const meta = torestore.wmMeta;
+      this.hubStack = cloneHubStack(meta.hubStack);
+      this.lastHubLevelName = meta.lastHubLevelName || "";
+
+      const restoredCleared = new Set(
+        Array.isArray(meta.cleared) ? meta.cleared.map(normalizeStageName).filter(Boolean) : []
+      );
+      if (!setsEqual(this.clearedLevels, restoredCleared)) {
+        this.clearedLevels = restoredCleared;
+        this.saveToStorage();
+      }
+    },
+
+    afterUndoRestore: function (torestore, prevLevelNo) {
+      if (torestore && torestore.wmMeta && torestore.wmMeta.restartSnapshot) {
+        restartTarget = clonePlainSnapshot(torestore.wmMeta.restartSnapshot);
+      }
+
+      const crossedLevel = typeof prevLevelNo === "number" && prevLevelNo !== curLevelNo;
+      if (crossedLevel) {
+        // レベル境界をまたいで巻き戻った際はカメラ・キャンバス寸法を再計算し、自動linkループも抑止
+        const info = this.getActivePlayerInfo();
+        const link = this.getLinkAtPlayer(info);
+        this.suppressLinkCellIndex = (link && info) ? info.cellIndex : -1;
+
+        if (typeof resetFlickDat === "function") resetFlickDat();
+        if (typeof initSmoothCamera === "function") initSmoothCamera();
+        if (typeof updateCameraPositionTarget === "function") updateCameraPositionTarget();
+        if (typeof canvasResize === "function") canvasResize();
+      } else if (torestore && torestore.wmMeta && typeof torestore.wmMeta.suppressLinkCellIndex === "number") {
+        this.suppressLinkCellIndex = torestore.wmMeta.suppressLinkCellIndex;
+      }
+
+      this.syncHubBoardState();
+      this.updateHud();
+    },
+
+    // --- localStorage 永続化 ---
+    getStorageKey: function () {
+      if (typeof state === "undefined" || !state || !state.metadata) {
+        return null;
+      }
+      const rawTitle = normalizeStageName(state.metadata.title || "untitled");
+      if (!rawTitle || state.title === "Empty Game") {
+        return null;
+      }
+      return STORAGE_PREFIX + hashString(rawTitle.toLowerCase()) + "_v" + STORAGE_SCHEMA_VERSION;
+    },
+
+    ensureStorageLoaded: function (forceReload) {
+      const key = this.getStorageKey();
+      if (!key) return;
+      if (!forceReload && this.loadedStorageKey === key) {
+        return;
+      }
+      this.loadedStorageKey = key;
+      this.clearedLevels = new Set();
+      this.lastHubLevelName = "";
+
+      try {
+        if (typeof localStorage === "undefined" || !localStorage) return;
+        const raw = localStorage.getItem(key);
+        if (!raw) return;
+        const parsed = JSON.parse(raw);
+        if (parsed && Array.isArray(parsed.cleared)) {
+          for (let i = 0; i < parsed.cleared.length; i++) {
+            const n = normalizeStageName(parsed.cleared[i]);
+            if (n) this.clearedLevels.add(n);
+          }
+        }
+        if (parsed && typeof parsed.lastHubLevelName === "string") {
+          this.lastHubLevelName = parsed.lastHubLevelName;
+        }
+      } catch (err) {
+        console.warn("[WorldMapExt] セーブデータの読み込みに失敗しました:", err);
+      }
+    },
+
+    saveToStorage: function () {
+      const key = this.getStorageKey();
+      if (!key) return;
+      this.loadedStorageKey = key;
+
+      try {
+        if (typeof localStorage === "undefined" || !localStorage) return;
+        const payload = {
+          schemaVersion: STORAGE_SCHEMA_VERSION,
+          gameTitle: (state && state.metadata && state.metadata.title) || "",
+          cleared: Array.from(this.clearedLevels),
+          lastHubLevelName: this.lastHubLevelName || "",
+          updatedAt: Date.now()
+        };
+        localStorage.setItem(key, JSON.stringify(payload));
+      } catch (err) {
+        console.warn("[WorldMapExt] セーブデータの保存に失敗しました:", err);
+      }
+    },
+
+    isStageCleared: function (stageName) {
+      this.ensureStorageLoaded(false);
+      const norm = normalizeStageName(stageName);
+      if (!norm) return false;
+      if (this.clearedLevels.has(norm)) return true;
+      const low = norm.toLowerCase();
+      for (const item of this.clearedLevels) {
+        if (item.toLowerCase() === low) return true;
+      }
+      return false;
+    },
+
+    markStageCleared: function (stageName) {
+      this.ensureStorageLoaded(false);
+      const norm = normalizeStageName(stageName);
+      if (!norm) return;
+      this.clearedLevels.add(norm);
+      this.saveToStorage();
+    },
+
+    clearSaveData: function () {
+      // セーブ初期化操作自体も Undo で取り消せるよう現在状態を時系列に積んでおく
+      if (typeof addUndoState === "function" && typeof backupLevel === "function") {
+        addUndoState(backupLevel());
+      }
+      const key = this.getStorageKey();
+      this.clearedLevels = new Set();
+      this.lastHubLevelName = "";
+      try {
+        if (key && typeof localStorage !== "undefined" && localStorage) {
+          localStorage.removeItem(key);
+        }
+      } catch (err) {
+        console.warn("[WorldMapExt] セーブデータの削除に失敗しました:", err);
+      }
+      this.syncHubBoardState();
+      this.updateHud();
+      if (typeof redraw === "function") {
+        redraw();
+      }
+    },
+
+    // --- 効果音フォールバック ---
     playFallbackSfx: function (eventName, seeds) {
       if (typeof playSound !== "function") return;
       if (typeof unitTesting !== "undefined" && unitTesting) return;
@@ -103,7 +348,6 @@
         typeof state !== "undefined" && state &&
         state.sfx_Events && state.sfx_Events[eventName] !== undefined
       ) {
-        // スクリプト側で ENDLEVEL / STARTLEVEL / CANCEL が定義済みならそちらに任せる
         return;
       }
       if (this.clearChimeTimer) {
@@ -121,7 +365,62 @@
       }
     },
 
-    // --- クリア演出バナーの生成・表示切替 ---
+    // --- DOM版HUDバー・クリアバナーの生成 ---
+    ensureHud: function () {
+      if (typeof document === "undefined" || !document.body) {
+        return null;
+      }
+
+      const host =
+        document.getElementById("righttophalf") ||
+        document.querySelector(".gameContainer") ||
+        document.body;
+      const isHosted = host !== document.body;
+
+      if (this.hudEl && host.contains(this.hudEl)) {
+        return this.hudEl;
+      }
+
+      const existing = document.getElementById(HUD_ID);
+      if (existing) {
+        if (existing.parentNode !== host) {
+          host.appendChild(existing);
+        }
+        this.hudEl = existing;
+        return existing;
+      }
+
+      const bar = document.createElement("div");
+      bar.id = HUD_ID;
+      bar.style.cssText = [
+        "position: " + (isHosted ? "absolute" : "fixed"),
+        "top: 8px",
+        "left: 50%",
+        "transform: translateX(-50%)",
+        "z-index: 9999",
+        "background: rgba(20, 20, 28, 0.90)",
+        "color: #f0eee6",
+        "border: 1px solid #555568",
+        "border-radius: 6px",
+        "padding: 5px 12px",
+        "font-family: sans-serif",
+        "font-size: 13px",
+        "line-height: 1.4",
+        "pointer-events: none",
+        "white-space: nowrap",
+        "max-width: 95%",
+        "overflow: hidden",
+        "text-overflow: ellipsis",
+        "box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4)"
+      ].join(";");
+      bar.textContent = "WorldMapExt: Ready";
+
+      host.appendChild(bar);
+      this.hudEl = bar;
+      this.initialized = true;
+      return bar;
+    },
+
     ensureClearBanner: function () {
       if (typeof document === "undefined" || !document.body) {
         return null;
@@ -185,63 +484,7 @@
       banner.style.display = "block";
     },
 
-    // --- 1. DOM版HUDバーの自動生成 ---
-    ensureHud: function () {
-      if (typeof document === "undefined" || !document.body) {
-        return null;
-      }
-
-      const host =
-        document.getElementById("righttophalf") ||
-        document.querySelector(".gameContainer") ||
-        document.body;
-      const isHosted = host !== document.body;
-
-      if (this.hudEl && host.contains(this.hudEl)) {
-        return this.hudEl;
-      }
-
-      const existing = document.getElementById(HUD_ID);
-      if (existing) {
-        if (existing.parentNode !== host) {
-          host.appendChild(existing);
-        }
-        this.hudEl = existing;
-        return existing;
-      }
-
-      const bar = document.createElement("div");
-      bar.id = HUD_ID;
-      bar.style.cssText = [
-        "position: " + (isHosted ? "absolute" : "fixed"),
-        "top: 8px",
-        "left: 50%",
-        "transform: translateX(-50%)",
-        "z-index: 9999",
-        "background: rgba(20, 20, 28, 0.90)",
-        "color: #f0eee6",
-        "border: 1px solid #555568",
-        "border-radius: 6px",
-        "padding: 5px 12px",
-        "font-family: sans-serif",
-        "font-size: 13px",
-        "line-height: 1.4",
-        "pointer-events: none",
-        "white-space: nowrap",
-        "max-width: 95%",
-        "overflow: hidden",
-        "text-overflow: ellipsis",
-        "box-shadow: 0 2px 8px rgba(0, 0, 0, 0.4)"
-      ].join(";");
-      bar.textContent = "WorldMapExt: Ready";
-
-      host.appendChild(bar);
-      this.hudEl = bar;
-      this.initialized = true;
-      return bar;
-    },
-
-    // --- 2. レベル名・リンク解決ヘルパー ---
+    // --- レベル名・リンク解決ヘルパー ---
     getLevelDisplayName: function (levelIdx) {
       if (typeof state === "undefined" || !state || !Array.isArray(state.levels)) {
         return "Level ?";
@@ -278,22 +521,19 @@
       if (!link || typeof state === "undefined" || !state || !Array.isArray(state.levels)) {
         return -1;
       }
-      const target = String(link.target || "").trim();
+      const target = normalizeStageName(link.target);
       const targetLow = target.toLowerCase();
 
-      // 1. level <Title> 完全一致
       let idx = state.levels.findIndex(function (lv) {
         return lv && lv.title === target;
       });
       if (idx !== -1) return idx;
 
-      // 2. section <Name> 完全一致
       idx = state.levels.findIndex(function (lv) {
         return lv && lv.section === target;
       });
       if (idx !== -1) return idx;
 
-      // 3. 大文字小文字を無視した一致
       idx = state.levels.findIndex(function (lv) {
         return lv && (
           (lv.title && String(lv.title).toLowerCase() === targetLow) ||
@@ -302,7 +542,6 @@
       });
       if (idx !== -1) return idx;
 
-      // 4. compiler.js の targetNo フォールバック
       if (typeof link.targetNo === "number" && link.targetNo !== -9999) {
         const fallbackIdx = link.targetNo < 0 ? (-1 - link.targetNo) : link.targetNo;
         if (fallbackIdx >= 0 && fallbackIdx < state.levels.length) {
@@ -312,7 +551,6 @@
       return -1;
     },
 
-    // 指定レベル時点で有効な link 定義一覧を取得（同名オブジェクトは最新定義を優先）
     getVisibleLinks: function (levelIdx) {
       if (
         typeof state === "undefined" || !state ||
@@ -336,12 +574,13 @@
         seenObjects.add(objKey);
 
         const objDef = state.objects && (state.objects[raw.object] || state.objects[objKey]);
+        const targetIndex = this.resolveLinkTargetIndex(raw);
         dedupedReversed.push({
           object: raw.object,
           objectKey: objKey,
           objectId: objDef && typeof objDef.id === "number" ? objDef.id : -1,
-          target: raw.target,
-          targetIndex: this.resolveLinkTargetIndex(raw),
+          target: normalizeStageName(raw.target),
+          targetIndex: targetIndex,
           lineNumber: raw.lineNumber
         });
       }
@@ -349,7 +588,31 @@
       return dedupedReversed.reverse();
     },
 
-    // 現在の盤面（curLevel）上に実際に配置されている link 一覧を取得
+    levelIndexIsHub: function (levelIdx) {
+      if (
+        typeof state === "undefined" || !state ||
+        !Array.isArray(state.levels) || levelIdx < 0 || levelIdx >= state.levels.length
+      ) {
+        return false;
+      }
+      const lv = state.levels[levelIdx];
+      if (!lv || typeof lv.getCell !== "function" || !lv.objects || lv.objects.length === 0) {
+        return false;
+      }
+      const visible = this.getVisibleLinks(levelIdx);
+      if (visible.length === 0) return false;
+      const total = lv.width * lv.height;
+      for (let i = 0; i < visible.length; i++) {
+        const objId = visible[i].objectId;
+        if (objId < 0) continue;
+        for (let c = 0; c < total; c++) {
+          const cell = lv.getCell(c);
+          if (cell && cell.get(objId)) return true;
+        }
+      }
+      return false;
+    },
+
     getLinksPresentOnBoard: function () {
       if (
         typeof curLevel === "undefined" || !curLevel ||
@@ -370,7 +633,9 @@
         for (let cellIdx = 0; cellIdx < total; cellIdx++) {
           const cell = curLevel.getCell(cellIdx);
           if (cell && cell.get(lk.objectId)) {
-            present.push(lk);
+            present.push(Object.assign({}, lk, {
+              isTargetHub: this.levelIndexIsHub(lk.targetIndex)
+            }));
             break;
           }
         }
@@ -378,7 +643,116 @@
       return present;
     },
 
-    // --- 3. 操作中プレイヤーの座標と足元オブジェクト名を取得 ---
+    // --- マップ盤面のクリア印（ClearedMark）＆クリア数ゲート（Gate_<N>）自動同期 ---
+    findSpecialObjectIds: function () {
+      let clearedMarkId = -1;
+      const gates = [];
+      if (typeof state === "undefined" || !state || !Array.isArray(state.idDict)) {
+        return { clearedMarkId: -1, gates: [] };
+      }
+      for (let id = 0; id < state.idDict.length; id++) {
+        const rawName = String(state.idDict[id] || "");
+        const low = rawName.toLowerCase();
+        if (low === "clearedmark") {
+          clearedMarkId = id;
+        } else {
+          const m = /^gate_(\d+)$/i.exec(rawName);
+          if (m) {
+            gates.push({
+              id: id,
+              name: rawName,
+              requiredCount: parseInt(m[1], 10)
+            });
+          }
+        }
+      }
+      return { clearedMarkId: clearedMarkId, gates: gates };
+    },
+
+    syncHubBoardState: function () {
+      if (
+        typeof state === "undefined" || !state ||
+        typeof curLevel === "undefined" || !curLevel ||
+        typeof curLevel.getCell !== "function" ||
+        typeof curLevel.setCell !== "function" ||
+        !curLevel.objects || curLevel.objects.length === 0
+      ) {
+        return;
+      }
+
+      this.ensureStorageLoaded(false);
+
+      const presentLinks = this.getLinksPresentOnBoard();
+      if (presentLinks.length === 0) {
+        return;
+      }
+
+      const special = this.findSpecialObjectIds();
+      if (special.clearedMarkId < 0 && special.gates.length === 0) {
+        return;
+      }
+
+      const initialLevel =
+        Array.isArray(state.levels) && state.levels[curLevelNo] &&
+        typeof state.levels[curLevelNo].getCell === "function"
+          ? state.levels[curLevelNo]
+          : null;
+
+      const totalCleared = this.clearedLevels.size;
+      const totalCells = curLevel.width * curLevel.height;
+
+      for (let cellIdx = 0; cellIdx < totalCells; cellIdx++) {
+        const cell = curLevel.getCell(cellIdx);
+        if (!cell) continue;
+        let changed = false;
+
+        if (special.clearedMarkId >= 0) {
+          let matchedLink = null;
+          for (let i = presentLinks.length - 1; i >= 0; i--) {
+            if (presentLinks[i].objectId >= 0 && cell.get(presentLinks[i].objectId)) {
+              matchedLink = presentLinks[i];
+              break;
+            }
+          }
+          if (matchedLink && !matchedLink.isTargetHub) {
+            const shouldHaveMark = this.isStageCleared(matchedLink.target);
+            if (shouldHaveMark && !cell.get(special.clearedMarkId)) {
+              cell.ibitset(special.clearedMarkId);
+              changed = true;
+            } else if (!shouldHaveMark && cell.get(special.clearedMarkId)) {
+              cell.ibitclear(special.clearedMarkId);
+              changed = true;
+            }
+          }
+        }
+
+        if (special.gates.length > 0) {
+          const initCell =
+            initialLevel && cellIdx < initialLevel.width * initialLevel.height
+              ? initialLevel.getCell(cellIdx)
+              : null;
+
+          for (let g = 0; g < special.gates.length; g++) {
+            const gate = special.gates[g];
+            if (totalCleared >= gate.requiredCount) {
+              if (cell.get(gate.id)) {
+                cell.ibitclear(gate.id);
+                changed = true;
+              }
+            } else if (initCell && initCell.get(gate.id) && !cell.get(gate.id)) {
+              cell.ibitset(gate.id);
+              changed = true;
+            }
+          }
+        }
+
+        if (changed) {
+          curLevel.setCell(cellIdx, cell);
+        }
+      }
+    },
+
+    // --- 操作中プレイヤーの座標と足元オブジェクト名を取得 ---
     getActivePlayerInfo: function () {
       if (
         typeof state === "undefined" || !state || !Array.isArray(state.idDict) ||
@@ -433,7 +807,6 @@
       return null;
     },
 
-    // Activeプレイヤーが現在乗っているマスの link 定義を返す
     getLinkAtPlayer: function (playerInfo) {
       const info = playerInfo || this.getActivePlayerInfo();
       if (!info || !Array.isArray(info.objectsHere)) return null;
@@ -450,7 +823,7 @@
       return null;
     },
 
-    // --- 4. ステージ入場・途中離脱・勝利帰還コア処理 ---
+    // --- ステージ入場・途中離脱・勝利帰還コア処理（単一時系列Undo対応） ---
     canReturnToHub: function () {
       if (this.hubStack.length === 0) return false;
       if (typeof titleScreen !== "undefined" && titleScreen && (typeof titleMode === "undefined" || titleMode !== 3)) return false;
@@ -474,7 +847,6 @@
 
       const info = this.getActivePlayerInfo();
 
-      // 自動 link ルール経由の場合、帰還直後の同一セルでは再入場を抑止
       if (opts.viaAutoRule && info && info.cellIndex === this.suppressLinkCellIndex) {
         return true;
       }
@@ -489,23 +861,30 @@
         return false;
       }
 
-      // 1. 親マップの状態・Undo履歴・Restart基準を丸ごと退避
+      // 1. 入場直前のマップ状態を単一時系列 Undo スタックへ記録（Zで入場自体を巻き戻せるようにする）
+      const preEnterSnapshot = backupLevel();
+      if (typeof addUndoState === "function") {
+        addUndoState(preEnterSnapshot);
+      }
+
+      const hubName = this.getLevelDisplayName(curLevelNo);
+      this.lastHubLevelName = hubName;
+
+      // 2. 親マップ情報（M帰還・クリア帰還用の盤面＆R基準点）を hubStack へ退避
       const frame = {
         levelNo: curLevelNo,
-        levelName: this.getLevelDisplayName(curLevelNo),
-        snapshot: backupLevel(),
+        levelName: hubName,
+        snapshot: clonePlainSnapshot(preEnterSnapshot),
         restartSnapshot:
           typeof restartTarget !== "undefined" && restartTarget
-            ? deepClone(restartTarget)
-            : backupLevel(),
-        backups: Array.isArray(backups) ? backups.slice() : [],
+            ? clonePlainSnapshot(restartTarget)
+            : clonePlainSnapshot(preEnterSnapshot),
         enteredCellIndex: info ? info.cellIndex : -1,
         targetLevelNo: targetIndex,
-        targetLevelName: link.target
+        targetLevelName: normalizeStageName(link.target)
       };
       this.hubStack.push(frame);
       this.suppressLinkCellIndex = -1;
-      this.pendingStageInit = true;
       this.isClearingStage = false;
       this.setClearBanner(false);
 
@@ -515,16 +894,10 @@
 
       this.playFallbackSfx("startlevel", DEFAULT_SFX_ENTER);
 
-      // 2. 対象ステージへ遷移（負値インデックス指定で確実に levels[targetIndex] を開く）
+      // 3. 対象ステージへ遷移（backups は破棄せず維持し、restartTarget のみ現ステージ初期状態へ更新される）
       gotoLevel(-1 - targetIndex);
 
-      // 3. ステージ内の Undo / Restart を親マップから完全分離
-      if (typeof textMode !== "undefined" && !textMode) {
-        backups = [];
-        restartTarget = backupLevel();
-        this.pendingStageInit = false;
-      }
-
+      this.syncHubBoardState();
       this.updateHud();
       if (typeof redraw === "function") {
         redraw();
@@ -538,12 +911,16 @@
         return false;
       }
 
+      // Mキー途中離脱の場合、離脱直前のステージ途中盤面を Undo 時系列へ積む（Zでステージ途中へ戻せる）
+      // ※勝利帰還(fromWin: true)の場合は、最終1手の直前盤面が procInp で既に backups 末尾に積まれているため不要
+      if (!opts.fromWin && typeof addUndoState === "function" && typeof backupLevel === "function") {
+        addUndoState(backupLevel());
+      }
+
       const frame = this.hubStack.pop();
-      this.pendingStageInit = false;
       this.isClearingStage = false;
       this.setClearBanner(false);
 
-      // 1. エンジン側の一時状態をクリア
       if (typeof winning !== "undefined") winning = false;
       if (typeof againing !== "undefined") againing = false;
       if (typeof messagetext !== "undefined") messagetext = "";
@@ -554,17 +931,22 @@
       if (typeof quittingTitleScreen !== "undefined") quittingTitleScreen = false;
       if (typeof linkStack !== "undefined") linkStack = [];
 
-      // 2. 親マップの盤面・Undo履歴・Restart基準を復元
       curLevelNo = frame.levelNo;
       curLevel = state.levels[curLevelNo].clone();
       RebuildLevelArrays();
       restoreLevel(frame.snapshot, true);
 
-      backups = Array.isArray(frame.backups) ? frame.backups.slice() : [];
-      restartTarget = frame.restartSnapshot ? deepClone(frame.restartSnapshot) : backupLevel();
+      // 親マップの R (Restart) 基準点を復元（backups は単一時系列のまま保持！）
+      restartTarget = frame.restartSnapshot ? clonePlainSnapshot(frame.restartSnapshot) : backupLevel();
 
-      // 3. 扉の真上に戻った直後の自動再入場をガード
+      // クリア印とゲート状態を復帰直後の盤面に即反映
+      this.syncHubBoardState();
+
       this.suppressLinkCellIndex = frame.enteredCellIndex;
+      this.lastHubLevelName = frame.levelName || this.getLevelDisplayName(curLevelNo);
+      if (opts.fromWin) {
+        this.saveToStorage();
+      }
 
       if (!opts.fromWin) {
         if (typeof tryPlayCancelSound === "function") {
@@ -588,7 +970,7 @@
       return true;
     },
 
-    // --- 5. キー入力・エンジンフックハンドラ ---
+    // --- キー入力・エンジンフックハンドラ ---
     handleEnterKey: function () {
       if (
         (typeof titleScreen !== "undefined" && titleScreen) ||
@@ -612,11 +994,10 @@
       return this.returnToParentHub({ fromWin: false });
     },
 
-    // 標準の `link` ルールコマンドが発火した際のフック
     onEngineGotoLink: function () {
       const info = this.getActivePlayerInfo();
       if (info && info.cellIndex === this.suppressLinkCellIndex) {
-        return true; // 帰還直後の自動再入場をブロック
+        return true;
       }
       const link = this.getLinkAtPlayer(info);
       if (!link) {
@@ -625,19 +1006,21 @@
       return this.enterLinkedLevel(link, { viaAutoRule: true });
     },
 
-    // リンクオブジェクトが存在するハブマップ上では WINCONDITIONS（All Goal on Box 等の空真成立）を抑止する
     shouldSuppressWinConditions: function () {
       return this.getLinksPresentOnBoard().length > 0;
     },
 
-    // 勝利演出の待機秒数（ステージクリア時は余韻を持たせる）
     getWinDelaySeconds: function () {
       return this.isClearingStage ? STAGE_CLEAR_DELAY_SEC : 0.5;
     },
 
-    // ステージ勝利時（DoWin）フック
     onLevelWon: function () {
-      // クリア効果音（ENDLEVEL未定義時の2音チャイム）
+      const currentStageName =
+        this.hubStack.length > 0
+          ? (this.hubStack[this.hubStack.length - 1].targetLevelName || this.getLevelDisplayName(curLevelNo))
+          : this.getLevelDisplayName(curLevelNo);
+      this.markStageCleared(currentStageName);
+
       this.playFallbackSfx("endlevel", [DEFAULT_SFX_CLEAR_1, DEFAULT_SFX_CLEAR_2]);
 
       if (this.hubStack.length > 0) {
@@ -645,7 +1028,6 @@
           this.returnToParentHub({ fromWin: true });
           return true;
         }
-        // 通常プレイ時は即座に戻らず、クリア音＋STAGE CLEAR演出を出して待機後に帰還する
         this.isClearingStage = true;
         this.updateHud();
         return false;
@@ -653,7 +1035,6 @@
       return false;
     },
 
-    // 勝利待機時間（winning）満了後の遷移フック（nextLevel冒頭から呼ばれる）
     onAdvanceAfterWin: function () {
       if (!this.isClearingStage) {
         return false;
@@ -670,27 +1051,25 @@
     onGameReset: function () {
       this.hubStack = [];
       this.suppressLinkCellIndex = -1;
-      this.pendingStageInit = false;
       this.isClearingStage = false;
       if (this.clearChimeTimer) {
         clearTimeout(this.clearChimeTimer);
         this.clearChimeTimer = null;
       }
       this.setClearBanner(false);
+      this.ensureStorageLoaded(true);
+      this.syncHubBoardState();
       this.updateHud();
     },
 
+    onBeforeInitialBackup: function () {
+      this.ensureStorageLoaded(false);
+      this.syncHubBoardState();
+    },
+
     onLevelLoaded: function () {
-      // メッセージ画面経由でステージ本体に入った直後の Undo/Restart 分離
-      if (
-        this.pendingStageInit &&
-        this.hubStack.length > 0 &&
-        typeof textMode !== "undefined" && !textMode
-      ) {
-        backups = [];
-        restartTarget = backupLevel();
-        this.pendingStageInit = false;
-      }
+      this.ensureStorageLoaded(false);
+      this.syncHubBoardState();
       this.updateHud();
     },
 
@@ -704,7 +1083,7 @@
       this.updateHud();
     },
 
-    // --- 6. HUD描画更新 ---
+    // --- HUD描画更新 ---
     updateHud: function () {
       const bar = this.ensureHud();
       if (!bar) return;
@@ -717,18 +1096,25 @@
       bar.style.display = "block";
       bar.textContent = "";
 
+      this.ensureStorageLoaded(false);
+
       const self = this;
       const info = this.getActivePlayerInfo();
       const presentLinks = this.getLinksPresentOnBoard();
       const standingLink = this.getLinkAtPlayer(info);
       const inLinkedStage = this.hubStack.length > 0 && presentLinks.length === 0;
+      const canUndoNow = typeof backups !== "undefined" && Array.isArray(backups) && backups.length > 0;
 
       if (inLinkedStage) {
         const topFrame = this.hubStack[this.hubStack.length - 1];
         const stageName = topFrame.targetLevelName || this.getLevelDisplayName(curLevelNo);
+        const alreadyCleared = this.isStageCleared(stageName);
+
         this.hud.mode = "stage";
         this.hud.currentName = stageName;
         this.hud.standingLinkTarget = null;
+        this.hud.isCleared = alreadyCleared;
+        this.hud.clearedCount = this.clearedLevels.size;
         this.hud.totalLinkedStages = 0;
 
         if (this.isClearingStage) {
@@ -744,10 +1130,18 @@
         this.setClearBanner(false);
 
         const labelSpan = document.createElement("span");
+        const clearTag = alreadyCleared ? " [★CLEARED]" : "";
         const posStr = info ? (" | " + info.playerName + " (" + info.x + ", " + info.y + ")") : "";
-        labelSpan.textContent = stageName + posStr;
+        labelSpan.textContent = stageName + clearTag + posStr;
         bar.appendChild(labelSpan);
 
+        if (canUndoNow && typeof DoUndo === "function") {
+          bar.appendChild(makeHudButton("Z: 戻す", function () {
+            DoUndo(false, true);
+            if (typeof canvasResize === "function") canvasResize();
+            self.updateHud();
+          }));
+        }
         if (typeof textMode === "undefined" || !textMode) {
           bar.appendChild(makeHudButton("R: やり直す", function () {
             if (typeof DoRestart === "function") {
@@ -769,22 +1163,51 @@
 
       if (presentLinks.length > 0) {
         const hubName = this.getLevelDisplayName(curLevelNo);
+        const stageLinks = presentLinks.filter(function (lk) { return !lk.isTargetHub; });
+        const hubClearedCount = stageLinks.filter(function (lk) {
+          return self.isStageCleared(lk.target);
+        }).length;
+
+        const standingIsHub = standingLink ? this.levelIndexIsHub(standingLink.targetIndex) : false;
+        const standingCleared = (standingLink && !standingIsHub)
+          ? this.isStageCleared(standingLink.target)
+          : false;
+
         this.hud.mode = "hub";
         this.hud.currentName = standingLink ? standingLink.target : hubName;
         this.hud.standingLinkTarget = standingLink ? standingLink.target : null;
-        this.hud.totalLinkedStages = presentLinks.length;
+        this.hud.isCleared = standingCleared;
+        this.hud.clearedCount = hubClearedCount;
+        this.hud.totalLinkedStages = stageLinks.length;
+
+        const progressStr = stageLinks.length > 0
+          ? (" (" + hubClearedCount + "/" + stageLinks.length + ")")
+          : "";
 
         const labelSpan = document.createElement("span");
         if (standingLink) {
-          labelSpan.textContent = hubName + " ▶ " + standingLink.target;
+          const badge = standingCleared ? " [★CLEARED]" : "";
+          labelSpan.textContent = hubName + " ▶ " + standingLink.target + badge + progressStr;
           bar.appendChild(labelSpan);
-          bar.appendChild(makeHudButton("Enter: 入る", function () {
+          const enterLabel = standingIsHub
+            ? "Enter: 移動"
+            : (standingCleared ? "Enter: 再挑戦" : "Enter: 入る");
+          bar.appendChild(makeHudButton(enterLabel, function () {
             self.enterLinkedLevel(standingLink, { viaAutoRule: false });
           }));
         } else {
-          const posStr = info ? (" | Active: " + info.playerName + " (" + info.x + ", " + info.y + ")") : "";
-          labelSpan.textContent = hubName + posStr + " | Stages: " + presentLinks.length;
+          const posStr = info ? (" | " + info.playerName + " (" + info.x + ", " + info.y + ")") : "";
+          labelSpan.textContent =
+            hubName + " | Cleared: " + hubClearedCount + "/" + stageLinks.length + posStr;
           bar.appendChild(labelSpan);
+        }
+
+        if (canUndoNow && typeof DoUndo === "function") {
+          bar.appendChild(makeHudButton("Z: 戻す", function () {
+            DoUndo(false, true);
+            if (typeof canvasResize === "function") canvasResize();
+            self.updateHud();
+          }));
         }
 
         if (this.hubStack.length > 0) {
@@ -792,14 +1215,25 @@
             self.returnToParentHub({ fromWin: false });
           }));
         }
+
+        const isDevEnv =
+          (typeof IDE !== "undefined" && IDE) ||
+          Boolean(state && state.metadata && state.metadata.debug);
+        if (isDevEnv && this.clearedLevels.size > 0) {
+          bar.appendChild(makeHudButton("セーブ初期化", function () {
+            self.clearSaveData();
+          }, "danger"));
+        }
         return;
       }
 
-      // リンクを持たない単体ステージ実行時（従来の診断表示も維持）
+      // リンクを持たない単体ステージ実行時
       const lvLabel = this.getCurrentLevelLabel();
       this.hud.mode = "standalone";
       this.hud.currentName = lvLabel;
       this.hud.standingLinkTarget = null;
+      this.hud.isCleared = false;
+      this.hud.clearedCount = this.clearedLevels.size;
       this.hud.totalLinkedStages = 0;
 
       if (!info) {
@@ -819,19 +1253,18 @@
         " | Tile: [" + others.join(", ") + "]";
     },
 
-    // --- 7. 実環境の内部構造を調べるデバッグ関数 ---
     inspectState: function () {
       if (typeof state === "undefined" || !state) {
         console.warn("state が未定義です（ゲームをRUNしてから実行してください）");
         return;
       }
+      this.ensureStorageLoaded(false);
       const lvNo = typeof curLevelNo !== "undefined" ? curLevelNo : null;
       const lv = (Array.isArray(state.levels) && lvNo !== null) ? state.levels[lvNo] : null;
       const summary = {
         curLevelNo: lvNo,
-        curLevelSize: (typeof curLevel !== "undefined" && curLevel)
-          ? { width: curLevel.width, height: curLevel.height, n_tiles: curLevel.n_tiles }
-          : null,
+        storageKey: this.getStorageKey(),
+        clearedLevels: Array.from(this.clearedLevels),
         hud: Object.assign({}, this.hud),
         hubStackDepth: this.hubStack.length,
         suppressLinkCellIndex: this.suppressLinkCellIndex,
@@ -842,8 +1275,7 @@
           linksTop: lv.linksTop,
           message: lv.message
         } : null,
-        backupsLength: typeof backups !== "undefined" ? backups.length : null,
-        metadata: state.metadata || null
+        backupsLength: typeof backups !== "undefined" ? backups.length : null
       };
       console.log("=== WorldMapExt.inspectState ===", summary);
       return summary;

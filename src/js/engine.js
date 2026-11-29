@@ -737,8 +737,11 @@ function loadLevelFromLevelDat(state,leveldat,randomseed,clearinputhistory) {
       	initSmoothCamera();
       	twiddleMetadataExtras();
 
-		if (!state.metadata.allow_undo_level)
+		if (!state.metadata.allow_undo_level && !(typeof WorldMapExt !== "undefined" && WorldMapExt.preserveUndoAcrossLevels))
 	    	backups = [];
+		if (typeof WorldMapExt !== "undefined" && typeof WorldMapExt.onBeforeInitialBackup === "function") {
+			WorldMapExt.onBeforeInitialBackup();
+		}
 		restartTarget=backupLevel();
 		keybuffer=[];
 
@@ -951,6 +954,9 @@ function backupLevel() {
       	delete metadata.custom_font;
       	ret.metadata = metadata;
     }
+	if (typeof WorldMapExt !== "undefined" && typeof WorldMapExt.captureUndoMeta === "function") {
+		ret.wmMeta = WorldMapExt.captureUndoMeta();
+	}
 	return ret;
 }
 
@@ -1230,7 +1236,9 @@ function unconsolidateDiff(before,after) {
 		dat: after_objects,
 		width: before.width,
 		height: before.height,
-		oldflickscreendat: before.oldflickscreendat
+		oldflickscreendat: before.oldflickscreendat,
+		levelNo: before.levelNo,
+		wmMeta: before.wmMeta
 	}
 }
 
@@ -1320,7 +1328,7 @@ var screenheight=0;
 
 //compresses 'before' into diff
 function consolidateDiff(before,after){
-	if (before.width !== after.width || before.height!==after.height || before.dat.length!==after.dat.length){
+	if (before.levelNo !== after.levelNo || before.width !== after.width || before.height!==after.height || before.dat.length!==after.dat.length){
 		return before;
 	}
 	if (before.hasOwnProperty("diff")||after.hasOwnProperty("diff")){
@@ -1379,6 +1387,8 @@ function consolidateDiff(before,after){
 		height : before.height,
 		oldflickscreendat: before.oldflickscreendat,
 		metadata: before.metadata,
+		levelNo: before.levelNo,
+		wmMeta: before.wmMeta,
 	}
 }
 
@@ -1431,9 +1441,19 @@ function backupDiffers(){
 	}
 	var bak = backups[backups.length-1];
 
+	if (bak.levelNo !== undefined && bak.levelNo !== curLevelNo) {
+		return true;
+	}
+	if (typeof WorldMapExt !== "undefined" && typeof WorldMapExt.undoMetaDiffers === "function" && WorldMapExt.undoMetaDiffers(bak.wmMeta)) {
+		return true;
+	}
+
 	if (bak.hasOwnProperty("diff")){
 		return bak.dat.length!==0 && bak.dat[1]!==0;//if it's empty or if it's all 0s
 	} else {
+		if (curLevel.objects.length !== bak.dat.length) {
+			return true;
+		}
 		for (var i=0;i<curLevel.objects.length;i++) {
 			if (curLevel.objects[i]!==bak.dat[i]) {
 				return true;
@@ -1459,11 +1479,18 @@ function DoUndo(force,ignoreDuplicates, resetTween = true, resetAutoTick = true,
   }
 
   if (backups.length>0) {
+    var prevLevelNo = curLevelNo;
     var torestore = backups[backups.length-1];
 	if (debugSwitch.includes('undo')) console.log(`DoUndo length=${backups.length} torestore=`, torestore);
-    restoreLevel(torestore, null, resetTween, resetAutoTick); 
-	updateCameraPositionTarget();
     backups = backups.splice(0,backups.length-1);
+    if (typeof WorldMapExt !== "undefined" && typeof WorldMapExt.beforeUndoRestore === "function") {
+      WorldMapExt.beforeUndoRestore(torestore, prevLevelNo);
+    }
+    restoreLevel(torestore, prevLevelNo !== torestore.levelNo ? true : null, resetTween, resetAutoTick);
+    if (typeof WorldMapExt !== "undefined" && typeof WorldMapExt.afterUndoRestore === "function") {
+      WorldMapExt.afterUndoRestore(torestore, prevLevelNo);
+    }
+	updateCameraPositionTarget();
 	// look for undo across link
 	if (linkStack.length > 0 && linkStack.at(-1).backupTop == backups.length)
 	  linkStack.pop();

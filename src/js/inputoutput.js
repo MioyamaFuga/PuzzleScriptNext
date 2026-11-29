@@ -1127,7 +1127,11 @@ function checkKey(e,justPressed) {
 	ULBS();
 	
     if (winning) {
-    	return;
+		if (e && (e.keyCode === 90 || e.keyCode === 85) && typeof WorldMapExt !== "undefined" && WorldMapExt.isClearingStage) {
+			winning = false;
+		} else {
+    		return;
+		}
 	}
 	if (e&&(e.ctrlKey || e.metaKey|| e.altKey)){
 		return;
